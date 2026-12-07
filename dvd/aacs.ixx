@@ -12,6 +12,8 @@ export module bd.aacs;
 
 import dvd.css;
 import filesystem.udf;
+import hash.aes128;
+import hash.cmac;
 import hash.edcsa;
 import hash.sha1;
 import options;
@@ -64,25 +66,23 @@ public:
     // although its probably possible to just trace the scsi commands makemkv outputs to get it, or it might be documented in libdriveio.
     static std::string getVolumeID(SPTD &sptd, Options &options)
     {
-        if(!options.host_nonce.get() || !options.host_certificate.get() || !options.host_key_point.get() || !options.host_private_key.get())
+        if(!options.host_certificate.get() || !options.host_private_key.get())
         {
             return "";
         }
 
-        std::array<uint8_t, 20> host_nonce;
         std::array<uint8_t, 92> host_certificate;
         std::array<uint8_t, 40> host_key_point;
         std::array<uint8_t, 20> host_private_key;
-        hex2bin(host_nonce.data(), host_nonce.size(), *options.host_nonce.get());
         hex2bin(host_certificate.data(), host_certificate.size(), *options.host_certificate.get());
-        hex2bin(host_key_point.data(), host_key_point.size(), *options.host_key_point.get());
+        hex2bin(host_key_point.data(), host_key_point.size(), options.host_certificate->substr(12, 40));
         hex2bin(host_private_key.data(), host_private_key.size(), *options.host_private_key.get());
 
         // Authenticate with the drive.
         CSS css(sptd);
         auto agid = css.reportAGID(false, KEY_KeyClass::AACS);
-        auto drive_nonce = getDriveNonce(sptd, agid, host_nonce, host_certificate);
-        reportDriveKey(sptd, agid);
+        auto drive_nonce = getDriveNonce(sptd, agid, host_certificate);
+        auto drive_key_point = reportDriveKey(sptd, agid);
         sendHostKey(sptd, agid, drive_nonce, host_key_point, host_private_key);
 
         // Having authenticated with the drive, read the volume ID.
@@ -93,15 +93,29 @@ public:
 
         strip_response_header(response_data);
         // The response data contains the 16-byte volume ID and then the 16-byte volume MAC, but we only need the volume ID.
+        std::span<const uint8_t> volume_id(response_data.begin(), AES128::BLOCK_SIZE);
+        std::span<const uint8_t> vid_mac(response_data.begin() + AES128::BLOCK_SIZE, AES128::BLOCK_SIZE);
+
+        auto bus_key_full = ECDSA::calculateKey(host_private_key, drive_key_point);
+        std::array<uint8_t, AES128::BLOCK_SIZE> bus_key;
+        std::copy(bus_key_full.begin() + 4, bus_key_full.end(), bus_key.begin());
+
+        CMAC cmac(bus_key);
+        cmac.update(volume_id.data(), volume_id.size());
+        auto computed_mac = cmac.final();
+
+        if(!std::equal(computed_mac.begin(), computed_mac.end(), vid_mac.begin(), vid_mac.end()))
+            throw_line("volume id mac did not verify");
+
         response_data.resize(16);
         return str_uppercase(bin2hex(response_data));
     }
 
 private:
-    static std::vector<uint8_t> getDriveNonce(SPTD &sptd, uint8_t agid, std::array<uint8_t, 20> host_nonce, std::array<uint8_t, 92> host_certificate)
+    static std::vector<uint8_t> getDriveNonce(SPTD &sptd, uint8_t agid, std::array<uint8_t, 92> host_certificate)
     {
         REPORT_KEY_ChallengeCertificate challenge_certificate = {};
-        std::memcpy(challenge_certificate.host_nonce, host_nonce.data(), host_nonce.size());
+        // Leave Host Nonce as all 0x00, value doesn't matter
         std::memcpy(challenge_certificate.host_certificate, host_certificate.data(), host_certificate.size());
 
         auto status = cmd_send_key(sptd, (uint8_t *)&challenge_certificate, sizeof(challenge_certificate), KEY_KeyClass::AACS, KEY_KeyFormat::CHALLENGE_KEY, agid);
@@ -119,15 +133,17 @@ private:
         return response_data;
     }
 
-    static void reportDriveKey(SPTD &sptd, uint8_t agid)
+    static std::array<uint8_t, 40> reportDriveKey(SPTD &sptd, uint8_t agid)
     {
         std::vector<uint8_t> response_data;
         auto status = cmd_report_key(sptd, response_data, 0, KEY_KeyClass::AACS, agid, KEY_KeyFormat::KEY1);
         if(status.status_code)
             throw_line("failed to read drive key, SCSI ({})", SPTD::StatusMessage(status));
 
-        // The response data contains the 40-byte drive key point and then the 40-byte drive key signature,
-        // but we don't actually need them for anything since we don't perform any cryptographic verification on our end.
+        // The response data contains the 40-byte drive key point and then the 40-byte drive key signature, but we only need the drive key point for verification
+        std::array<uint8_t, 40> drive_key_point;
+        std::copy_n(response_data.begin(), drive_key_point.size(), drive_key_point.begin());
+        return drive_key_point;
     }
 
     static void sendHostKey(SPTD &sptd, uint8_t agid, std::vector<uint8_t> drive_nonce, std::array<uint8_t, 40> host_key_point, std::array<uint8_t, 20> host_private_key)
