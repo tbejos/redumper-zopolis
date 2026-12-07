@@ -1,9 +1,11 @@
 // based on aacskeys
 
 module;
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 #include "throw_line.hh"
